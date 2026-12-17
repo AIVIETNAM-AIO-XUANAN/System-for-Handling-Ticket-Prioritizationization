@@ -2,6 +2,12 @@
 
 ---
 
+- Link POC: https://ticket-prioritization.streamlit.app/
+- Link GitHub: https://github.com/AIVIETNAM-AIO-DennisDuc/System-for-Handling-Ticket-Prioritization
+- Link YouTube: https://www.youtube.com/watch?v=GZlnQ1iumTs&list=PLV-z51IXzcUQ
+
+---
+
 ## I. GIỚI THIỆU
 
 Dự án tự động hóa khâu **tiếp nhận và điều phối ticket hỗ trợ kỹ thuật** bằng NLP và ML. Với mỗi ticket, hệ thống:
@@ -22,14 +28,14 @@ Dự án tự động hóa khâu **tiếp nhận và điều phối ticket hỗ 
 
 ## III. CÔNG NGHỆ SỬ DỤNG
 
-| Nhóm             | Công nghệ              |
-| ---------------- | ---------------------- |
-| Ngôn ngữ         | Python 3.10+           |
-| Giao diện        | Streamlit              |
-| Machine Learning | CatBoost, scikit-learn |
-| Xử lý dữ liệu    | pandas                 |
-| Lưu trữ          | SQLite                 |
-| Kiểm thử         | pytest                 |
+| Nhóm             | Công nghệ                                   |
+| ---------------- | ------------------------------------------- |
+| Ngôn ngữ         | Python 3.10+                                |
+| Giao diện        | Streamlit                                   |
+| Machine Learning | Logistic Regression, CatBoost, scikit-learn |
+| Xử lý dữ liệu    | pandas                                      |
+| Lưu trữ          | SQLite                                      |
+| Kiểm thử         | pytest                                      |
 
 ---
 
@@ -88,42 +94,51 @@ _Xóa từ khóa:_ bỏ các từ như `dashboard`, `billing`, `connector` khỏ
 
 - **Đầu vào** là nội dung tiếng Anh của ticket trong cột `content`.
 - **Đầu ra** gồm điểm tin cậy và một trong bốn nhãn `critical`, `high`, `medium`, `low`. Luật SLA chuyển các nhãn này thành P1–P4.
-- **Chuẩn bị dữ liệu** gồm lọc ticket trống, chuẩn hóa nội dung để nhận diện bản sao và loại các bản sao hoặc sự cố lặp qua các tập theo thời gian. TF-IDF được fit trên tập train.
+- **Chuẩn bị dữ liệu** gồm lọc ticket trống, chuẩn hóa nội dung để nhận diện bản sao và loại các bản sao hoặc sự cố lặp qua các tập theo thời gian.
+
+### VI.1. Thuật toán baseline: TF-IDF + Logistic Regression
+
+Dùng TF-IDF kết hợp theo từ (1–2 gram) và cụm 3–5 ký tự trong từ, kết hợp `LogisticRegression(C=0.25, class_weight="balanced")`. Mô hình đơn giản, chạy nhanh và làm mốc so sánh chính.
+
+### VI.2. Thuật toán chính: BGE-small + Logistic Regression
+
+Dùng mô hình Sentence Embedding `BAAI/bge-small-en-v1.5` (chạy bản ONNX nhẹ trên CPU qua `fastembed`) để chuyển văn bản thành vector ngữ nghĩa 384 chiều, sau đó phân loại bằng `LogisticRegression(C=5.0, class_weight="balanced")`.
+
+### VI.3. Thuật toán đối chứng: TF-IDF + Random Forest
+
+Random Forest dùng TF-IDF theo từ, độ sâu tối đa 64, ít nhất hai mẫu mỗi lá và cân bằng trọng số lớp.
+
+### VI.4. Kết quả trên tập validation và test
+
+Ba mô hình được đánh giá trên cùng hai tập Polaris theo thời gian sau khi lọc trùng: tập **validation** (2.246 ticket, gồm **258 ca `critical`**) và tập **test** (2.286 ticket, gồm **24 ca `critical`**).
+
+**Tập validation (2.246 ticket — 258 ca `critical`):**
+
+| Thuật toán                                        | Accuracy | Macro-F1 | Recall `critical` | ECE (càng thấp càng tốt) |
+| ------------------------------------------------- | -------: | -------: | ----------------: | -----------------------: |
+| **BGE-small + Logistic Regression (model chính)** |   99,60% |   0,9950 |       **100,00%** |               **0,0256** |
+| TF-IDF + Logistic Regression (baseline)           |   99,78% |   0,9973 |           100,00% |                   0,0822 |
+| TF-IDF + Random Forest (đối chứng)                |   99,64% |   0,9963 |            99,61% |                   0,1659 |
+
+**Tập test (2.286 ticket — 24 ca `critical`):**
+
+| Thuật toán                                        | Accuracy | Macro-F1 | Recall `critical` | ECE (càng thấp càng tốt) |
+| ------------------------------------------------- | -------: | -------: | ----------------: | -----------------------: |
+| **BGE-small + Logistic Regression (model chính)** |   98,78% |   0,9735 |        **95,83%** |               **0,0316** |
+| TF-IDF + Logistic Regression (baseline)           |   99,13% |   0,9770 |            95,83% |                   0,0929 |
+| TF-IDF + Random Forest (đối chứng)                |   99,13% |   0,9707 |            87,50% |                   0,1848 |
 
 ---
 
-### VI.1. Thuận toán Baseline: Random Forest
+### VI.5. Kết luận
 
-Random Forest dùng TF-IDF theo từ, độ sâu tối đa 64 và ít nhất hai mẫu mỗi lá. Kết quả của mô hình này là mốc so sánh trên tập test Polaris.
+**Sử dụng BGE-small + Logistic Regression (`C=5.0`) cho hệ thống.**
 
----
+- Trên cả hai tập validation và test, **BGE-small + Logistic Regression** giữ ổn định độ chính xác (~99%) và có **ECE thấp nhất** (`0,0256` trên validation và `0,0316` trên test) — thấp hơn khoảng **3 lần** so với baseline TF-IDF (`0,0822` / `0,0929`) và hơn **6 lần** so với Random Forest (`0,1659` / `0,1848`), giúp nhánh quyết định gọi LLM khi `confidence < 0,5` hoạt động tin cậy hơn.
+- Đạt Recall `critical` **100,00%** (258/258) trên tập validation và **95,83%** (23/24) trên tập test (cao hơn **87,50%** của Random Forest), đồng thời chuyển văn bản bằng Sentence Embedding (`BAAI/bge-small-en-v1.5`) giúp mô hình nắm bắt ngữ nghĩa cả câu thay vì chỉ khớp từ khóa như TF-IDF.
+- File classifier chỉ nặng ~6,9 KB, tốc độ suy luận trên CPU ~10–80 ms/ticket và dễ retrain định kỳ mà không cần GPU.
 
-### VI.2. Thuật toán so sánh
-
-- **Logistic Regression (model chính)** dùng TF-IDF theo từ và cụm 3–5 ký tự trong từ, với `C=0.25` và trọng số lớp cân bằng.
-- **Linear SVM** dùng TF-IDF theo từ và ký tự, hiệu chỉnh xác suất bằng sigmoid.
-
----
-
-### VI.3. Kết quả trên tập test
-
-Ba mô hình được chấm trên cùng 2.286 ticket test Polaris sau khi lọc trùng. Cột recall ghi số ca critical nhận đúng trên tổng số ca critical.
-
-| Thuật toán                            | Accuracy | Macro-F1 | Recall `critical` |
-| ------------------------------------- | -------: | -------: | ----------------: |
-| **Logistic Regression (model chính)** |   99,13% |   0,9770 |             23/24 |
-| Random Forest (baseline)              |   98,99% |   0,9697 |             21/24 |
-| Linear SVM                            |   98,73% |   0,9668 |             21/24 |
-
----
-
-### VI.4. Kết luận
-
-**Sử dụng Logistic Regression cho hệ thống.**
-
-- Trên test Polaris, Logistic Regression đạt Accuracy **99,13%** và Macro-F1 **0,9770**, cao hơn Random Forest baseline (**98,99%** và **0,9697**). Model nhận đúng **23/24** ca `critical`, so với **21/24** của Random Forest.
-
----
+**Hạn chế.** Polaris là bộ dữ liệu mô phỏng với phân bố nhãn gắn chặt theo loại sự cố và một số chủ đề không có mẫu `high`/`critical`. Do đó, với các ticket quá ngắn (thiếu ngữ cảnh ảnh hưởng) hoặc tình huống lạ ngoài miền Polaris, hệ thống vẫn cần kết hợp nhánh **LLM fallback** và vòng lặp **Continuous Learning** từ phản hồi của nhân viên.
 
 **Hạn chế**
 

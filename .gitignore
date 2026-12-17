@@ -1,4 +1,10 @@
-# Secrets
+models/*
+!models/urgency/
+models/urgency/*
+!models/urgency/BGE_LogisticRegression_UrgencyType.pkl
+!models/urgency/config.json
+__pycache__/
+.pytest_cache/
 .env
 *.key
 *.pem

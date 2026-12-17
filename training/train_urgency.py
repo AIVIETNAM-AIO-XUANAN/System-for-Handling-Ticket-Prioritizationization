@@ -1,18 +1,21 @@
-"""Train lại model urgency.
+"""Train lại model urgency (BAAI/bge-small-en-v1.5 + Logistic Regression).
 
-Chạy từ thư mục gốc: python training/train_urgency.py [--output models/urgency]
+Chạy từ thư mục gốc:
+    python training/train_urgency.py [--output models/urgency] [--cache path/to/cache.npz]
 """
 import argparse
 import json
+import os
 import pickle
 import sys
+import time
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
-from sklearn.feature_extraction.text import TfidfVectorizer
+from fastembed import TextEmbedding
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import classification_report, f1_score
-from sklearn.pipeline import FeatureUnion, Pipeline
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -20,7 +23,8 @@ from ticket_system import config  # noqa: E402
 
 DATA_DIR = config.ROOT_DIR / "data" / "polaris_processed"
 URGENCY_MODEL_DIR = config.ROOT_DIR / "models" / "urgency"
-MODEL_FILENAME = "LogisticRegression_UrgencyType.pkl"
+MODEL_FILENAME = "BGE_LogisticRegression_UrgencyType.pkl"
+DEFAULT_EMBEDDING_MODEL = "BAAI/bge-small-en-v1.5"
 LABELS = config.URGENCY_LEVELS
 SPLITS = ["train", "validation", "test"]
 
@@ -54,48 +58,90 @@ def load_splits(data_dir):
     return parts
 
 
-def build_pipeline():
-    word = TfidfVectorizer(
-        ngram_range=(1, 2), min_df=2, max_df=0.99, sublinear_tf=True, max_features=20_000
-    )
-    char = TfidfVectorizer(
-        analyzer="char_wb", ngram_range=(3, 5), min_df=3,
-        sublinear_tf=True, max_features=25_000,
-    )
-    features = FeatureUnion(
-        [("word", word), ("char", char)],
-        transformer_weights={"word": 1.0, "char": 0.65},
-    )
-    model = LogisticRegression(C=0.25, max_iter=1000, class_weight="balanced")
-    return Pipeline([("features", features), ("model", model)])
+def embed_texts(embedder, texts, desc=""):
+    """Chuyển danh sách văn bản sang vector embedding, sắp xếp theo độ dài để giảm padding."""
+    texts = [t if isinstance(t, str) else "" for t in texts]
+    n = len(texts)
+    if n == 0:
+        return np.empty((0, 384), dtype=np.float32)
+
+    t0 = time.perf_counter()
+    order = sorted(range(n), key=lambda i: len(texts[i]))
+    sorted_texts = [texts[i] for i in order]
+    chunks = []
+    step = 2000
+    for start in range(0, n, step):
+        part = sorted_texts[start:start + step]
+        chunks.append(np.array(list(embedder.embed(part, batch_size=32)), dtype=np.float32))
+        if n > step:
+            print(f"  [{desc}] {min(start + step, n)}/{n} ({time.perf_counter() - t0:.1f}s)", flush=True)
+    sorted_vecs = np.vstack(chunks)
+    vecs = np.empty_like(sorted_vecs)
+    vecs[order] = sorted_vecs
+    dt = time.perf_counter() - t0
+    print(f"Embedded {desc}: {vecs.shape} trong {dt:.1f}s", flush=True)
+    return vecs
+
+
+def load_or_compute_embeddings(parts, embedding_model, cache_path=None):
+    if cache_path and cache_path.is_file():
+        data = np.load(cache_path)
+        if all(split in data.files for split in SPLITS) and all(
+            len(data[split]) == len(parts[split]) for split in SPLITS
+        ):
+            print(f"Dùng cache embedding từ {cache_path}")
+            return {split: data[split] for split in SPLITS}
+
+    embedder = TextEmbedding(model_name=embedding_model, threads=os.cpu_count())
+    embs = {
+        split: embed_texts(embedder, parts[split]["content"].fillna(""), split)
+        for split in SPLITS
+    }
+    if cache_path:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        np.savez_compressed(cache_path, **embs)
+        print(f"Đã lưu cache embedding tại {cache_path}")
+    return embs
+
+
+def build_classifier(c_value=5.0):
+    return LogisticRegression(C=c_value, max_iter=1000, class_weight="balanced")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data-dir", type=Path, default=DATA_DIR)
-    parser.add_argument(
-        "--output", type=Path, default=URGENCY_MODEL_DIR
-    )
+    parser.add_argument("--output", type=Path, default=URGENCY_MODEL_DIR)
+    parser.add_argument("--embedding-model", type=str, default=DEFAULT_EMBEDDING_MODEL)
+    parser.add_argument("--C", type=float, default=5.0)
+    parser.add_argument("--cache", type=Path, default=None,
+                        help="File .npz lưu cache embedding để tránh tính lại.")
     args = parser.parse_args()
 
     parts = load_splits(args.data_dir)
-    train = parts["train"]
-    pipeline = build_pipeline().fit(train["content"], train["label"])
+    embs = load_or_compute_embeddings(parts, args.embedding_model, args.cache)
+
+    model = build_classifier(args.C).fit(embs["train"], parts["train"]["label"])
 
     for split in ("validation", "test"):
         rows = parts[split]
-        predicted = pipeline.predict(rows["content"])
+        predicted = model.predict(embs[split])
         score = f1_score(rows["label"], predicted, labels=LABELS, average="macro")
         print(f"{split} | {len(rows)} ticket | Macro-F1 {score:.4f}")
         print(classification_report(rows["label"], predicted, labels=LABELS, zero_division=0))
 
     args.output.mkdir(parents=True, exist_ok=True)
     with (args.output / MODEL_FILENAME).open("wb") as model_file:
-        pickle.dump(pipeline, model_file, protocol=4)
+        pickle.dump(model, model_file, protocol=4)
     (args.output / "config.json").write_text(json.dumps(
-        {"threshold": config.URGENCY_THRESHOLD,
-         "classes": [str(label) for label in pipeline.classes_]}, indent=2), encoding="utf-8")
-
+        {
+            "embedding_model": args.embedding_model,
+            "threshold": config.URGENCY_THRESHOLD,
+            "classes": [str(label) for label in model.classes_],
+        },
+        indent=2,
+    ), encoding="utf-8")
+    print(f"Đã lưu model tại {args.output / MODEL_FILENAME}")
 
 
 if __name__ == "__main__":
